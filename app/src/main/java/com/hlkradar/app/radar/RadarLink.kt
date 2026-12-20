@@ -68,7 +68,7 @@ class RadarLink(private val context: Context) {
         }
         if (device == null || adapter?.isEnabled != true) {
             connection.value = Conn.DISCONNECTED
-            messages.tryEmit("Bluetooth is off or not available")
+            if (!auto) messages.tryEmit("Bluetooth is off or not available")
             return
         }
         connection.value = Conn.CONNECTING

@@ -82,7 +82,11 @@ class NtfyRelay(base: String) : Relay() {
             val t = topics
             if (t.isEmpty()) {
                 connected.value = false
-                Thread.sleep(1_000)
+                try {
+                    Thread.sleep(1_000)
+                } catch (_: InterruptedException) {
+                    break
+                }
                 continue
             }
             try {

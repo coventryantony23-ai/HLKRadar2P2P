@@ -238,10 +238,7 @@ class RadarEngine private constructor(val app: Application) {
         val cameraChanged = m.frontCamera != motionSettings.value.frontCamera
         motionSettings.value = m
         store.saveMotion(m)
-        if (cameraChanged && motionRunning && !camera.isUsedBy("call")) {
-            setMotionRunning(false)
-            setMotionRunning(true)
-        }
+        if (cameraChanged && camera.track != null && camera.front != m.frontCamera) camera.switchCamera()
     }
 
     private fun onBtHome(address: String, r: BtHome.Reading) {

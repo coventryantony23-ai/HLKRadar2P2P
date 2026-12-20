@@ -172,16 +172,16 @@ class RemoteManager(
 
     private fun publishRaw(topic: String, key: String, o: JSONObject) {
         val r = relay ?: return
-        val plain = o.toString()
-        if (plain.length <= 2_600) {
-            r.publish(topic, envelope(key, plain))
+        val enc = Crypto.encrypt(key, o.toString())
+        if (enc.length <= 3_200) {
+            r.publish(topic, JSONObject().put("f", deviceId).put("d", enc).toString())
             return
         }
+        // the free relay takes messages up to 4 KB: split the encrypted text into parts
         val mid = Crypto.randomId(8)
-        val chunks = plain.chunked(2_400)
+        val chunks = enc.chunked(3_000)
         chunks.forEachIndexed { i, c ->
-            val part = JSONObject().put("t", "part").put("m", mid).put("i", i).put("n", chunks.size).put("c", c)
-            r.publish(topic, envelope(key, part.toString()))
+            r.publish(topic, JSONObject().put("f", deviceId).put("m", mid).put("i", i).put("n", chunks.size).put("d", c).toString())
         }
     }
 
@@ -190,20 +190,23 @@ class RemoteManager(
     private fun onRelayMessage(topic: String, body: String) {
         val env = runCatching { JSONObject(body) }.getOrNull() ?: return
         if (env.optString("f") == deviceId) return
-        val data = env.optString("d")
+        var data = env.optString("d")
+        if (env.has("m")) {
+            val mid = env.optString("m")
+            val n = env.optInt("n", 1).coerceIn(1, 64)
+            val i = env.optInt("i", 0)
+            val arr = parts.getOrPut(mid) { arrayOfNulls(n) }
+            if (i !in arr.indices) return
+            arr[i] = data
+            if (arr.any { it == null }) return
+            parts.remove(mid)
+            data = arr.joinToString("")
+        }
+        if (parts.size > 50) parts.clear()
         val link = links.value.find { it.topic == topic } ?: pendingLink.value?.takeIf { it.topic == topic }
         val key = link?.key ?: pairKeyFor(topic) ?: return
         val plain = Crypto.decrypt(key, data) ?: return
-        var o = runCatching { JSONObject(plain) }.getOrNull() ?: return
-        if (o.optString("t") == "part") {
-            val mid = o.getString("m")
-            val n = o.getInt("n")
-            val arr = parts.getOrPut(mid) { arrayOfNulls(n) }
-            arr[o.getInt("i")] = o.getString("c")
-            if (arr.any { it == null }) return
-            parts.remove(mid)
-            o = runCatching { JSONObject(arr.joinToString("")) }.getOrNull() ?: return
-        }
+        val o = runCatching { JSONObject(plain) }.getOrNull() ?: return
         if (link == null) {
             onPairMessage(topic, o)
             return
@@ -541,11 +544,17 @@ class RemoteManager(
             }
             "latest" -> {
                 val since = o.optLong("since")
-                engine.media.items.value.filter { it.kind == "photo" && it.ts >= since }.take(5).forEach { item ->
-                    sess.sendFile(engine.media.file(item.name), JSONObject().put("kind", "photo").put("label", item.label).put("a", true).put("ts", item.ts))
-                }
-                sess.sendText(JSONObject().put("t", "done"))
+                val list = engine.media.items.value.filter { it.kind == "photo" && it.ts >= since }.take(5)
+                sendSequential(sess, list) { sess.sendText(JSONObject().put("t", "done")) }
             }
+        }
+    }
+
+    /** Files go one after another, so their pieces don't mix. */
+    private fun sendSequential(sess: CallSession, items: List<MediaItem>, then: () -> Unit) {
+        val item = items.firstOrNull() ?: return then()
+        sess.sendFile(engine.media.file(item.name), JSONObject().put("kind", item.kind).put("label", item.label).put("a", true).put("ts", item.ts)) {
+            sendSequential(sess, items.drop(1), then)
         }
     }
 
