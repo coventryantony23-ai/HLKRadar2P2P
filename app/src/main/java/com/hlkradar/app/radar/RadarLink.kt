@@ -1,0 +1,232 @@
+package com.hlkradar.app.radar
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.UUID
+
+/**
+ * Bluetooth LE link to ONE HLK-LD2410C. Several links can be open at once
+ * (one per radar). Service FFF0, notify FFF1, write FFF2.
+ * All state is touched on the main thread only.
+ */
+@SuppressLint("MissingPermission")
+@Suppress("DEPRECATION")
+class RadarLink(private val context: Context) {
+
+    companion object {
+        val SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
+        val NOTIFY_UUID: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
+        val WRITE_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private const val MAX_RETRIES = 5
+    }
+
+    enum class Conn { DISCONNECTED, CONNECTING, CONNECTED, AUTH_FAILED }
+
+    val connection = MutableStateFlow(Conn.DISCONNECTED)
+    val frames = MutableSharedFlow<Any>(extraBufferCapacity = 128)
+    val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+
+    var deviceAddress: String? = null
+        private set
+    var onReady: (() -> Unit)? = null
+
+    private val main = Handler(Looper.getMainLooper())
+    private var gatt: BluetoothGatt? = null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private val queue = ArrayDeque<ByteArray>()
+    private var writing = false
+    private var writeFailures = 0
+    private val parser = Ld2410Parser()
+    private var userDisconnect = false
+    private var retries = 0
+
+    private val adapter get() = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    fun connect(address: String, auto: Boolean = false) {
+        closeGatt()
+        userDisconnect = false
+        if (!auto) retries = 0
+        deviceAddress = address
+        val device = try {
+            adapter?.getRemoteDevice(address)
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+        if (device == null || adapter?.isEnabled != true) {
+            connection.value = Conn.DISCONNECTED
+            messages.tryEmit("Bluetooth is off or not available")
+            return
+        }
+        connection.value = Conn.CONNECTING
+        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    fun disconnect() {
+        userDisconnect = true
+        closeGatt()
+        connection.value = Conn.DISCONNECTED
+    }
+
+    fun markAuthFailed() {
+        userDisconnect = true
+        closeGatt()
+        connection.value = Conn.AUTH_FAILED
+    }
+
+    private fun closeGatt() {
+        gatt?.let {
+            try {
+                it.disconnect()
+                it.close()
+            } catch (_: Exception) {
+            }
+        }
+        gatt = null
+        writeChar = null
+        queue.clear()
+        writing = false
+    }
+
+    private fun ready() {
+        connection.value = Conn.CONNECTED
+        retries = 0
+        onReady?.invoke()
+    }
+
+    fun send(vararg packets: ByteArray) {
+        main.post {
+            packets.forEach { queue.addLast(it) }
+            pump()
+        }
+    }
+
+    private fun pump() {
+        if (writing) return
+        val g = gatt ?: return
+        val c = writeChar ?: return
+        val packet = queue.removeFirstOrNull() ?: return
+        writing = true
+        val type = if ((c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0)
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        else
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        val ok = if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, packet, type) == BluetoothStatusCodes.SUCCESS
+        } else {
+            c.writeType = type
+            c.value = packet
+            g.writeCharacteristic(c)
+        }
+        if (!ok) {
+            writing = false
+            writeFailures++
+            if (writeFailures < 20) {
+                queue.addFirst(packet)
+                main.postDelayed({ pump() }, 100)
+            } else {
+                writeFailures = 0
+                messages.tryEmit("Could not send command to radar")
+            }
+        } else {
+            writeFailures = 0
+        }
+    }
+
+    private fun writeDescriptor(g: BluetoothGatt, d: BluetoothGattDescriptor, value: ByteArray) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(d, value)
+        } else {
+            d.value = value
+            g.writeDescriptor(d)
+        }
+    }
+
+    private fun handleData(value: ByteArray) {
+        main.post { parser.feed(value).forEach { frames.tryEmit(it) } }
+    }
+
+    private val callback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            main.post {
+                if (g != gatt) return@post
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (!g.requestMtu(185)) g.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    closeGatt()
+                    val address = deviceAddress
+                    if (!userDisconnect && address != null && retries < MAX_RETRIES) {
+                        retries++
+                        connection.value = Conn.CONNECTING
+                        main.postDelayed({
+                            if (!userDisconnect && gatt == null) connect(address, auto = true)
+                        }, 3_000)
+                    } else {
+                        connection.value = Conn.DISCONNECTED
+                    }
+                }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            main.post { if (g == gatt) g.discoverServices() }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            main.post {
+                if (g != gatt) return@post
+                val service = g.getService(SERVICE_UUID)
+                val notify = service?.getCharacteristic(NOTIFY_UUID)
+                val write = service?.getCharacteristic(WRITE_UUID)
+                if (notify == null || write == null) {
+                    messages.tryEmit("This device is not an HLK radar")
+                    disconnect()
+                    return@post
+                }
+                writeChar = write
+                g.setCharacteristicNotification(notify, true)
+                val cccd = notify.getDescriptor(CCCD_UUID)
+                if (cccd != null) {
+                    writeDescriptor(g, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    ready()
+                }
+            }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            main.post { if (g == gatt && connection.value != Conn.CONNECTED) ready() }
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            main.post {
+                if (g != gatt) return@post
+                writing = false
+                main.postDelayed({ pump() }, 60)
+            }
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            if (characteristic.uuid == NOTIFY_UUID) handleData(value.copyOf())
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT >= 33) return
+            val v = characteristic.value ?: return
+            if (characteristic.uuid == NOTIFY_UUID) handleData(v.copyOf())
+        }
+    }
+}

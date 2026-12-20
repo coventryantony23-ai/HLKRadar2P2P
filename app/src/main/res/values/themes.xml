@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_bg">#FF18181B</color>
+    <style name="Theme.HlkRadar" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFFAFAFA</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#FFFFFFFF</item>
+    </style>
+</resources>
