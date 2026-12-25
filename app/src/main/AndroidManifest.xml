@@ -62,6 +62,10 @@
             android:name=".remote.CallActionReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".ExitReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

@@ -709,6 +709,25 @@ class RadarEngine private constructor(val app: Application) {
 
     // ================================================================ background service
 
+    /**
+     * Stops everything (sensors, beeps, recording, remote link, background service)
+     * and closes the app. It starts again next time it is opened.
+     */
+    fun exit(activity: android.app.Activity?) {
+        try {
+            alarm.stop()
+            remote.hangup()
+            radars.value.values.forEach { it.disconnect() }
+            scanner.stopDiscovery()
+            scanner.setPassive(false)
+            if (motionRunning) setMotionRunning(false)
+        } catch (_: Exception) {
+        }
+        app.stopService(Intent(app, RadarService::class.java))
+        activity?.finishAndRemoveTask()
+        main.postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 500)
+    }
+
     /** Starts (or updates) the foreground service with what this phone needs. */
     fun ensureService() {
         val needed = sensors.value.isNotEmpty() || remote.settings.value.role != Role.NONE

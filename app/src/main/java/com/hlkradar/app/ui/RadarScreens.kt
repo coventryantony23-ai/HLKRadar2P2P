@@ -228,6 +228,22 @@ fun DeviceScreen(vm: RadarEngine, nav: Nav) {
                 NavRow("Connection & names") { nav.go("remoteSettings") }
                 NavRow("Photos & videos") { nav.go("media") }
             }
+            val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
+            var confirmExit by remember { mutableStateOf(false) }
+            OutlinedButton(onClick = { confirmExit = true }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Text("Stop app & exit", color = RedText, fontWeight = FontWeight.SemiBold)
+            }
+            Hint("The app normally keeps running in the background (notification) so it can record, beep and answer Phone B. Stop it here or with Stop on the notification.")
+            if (confirmExit) {
+                AlertDialog(
+                    onDismissRequest = { confirmExit = false },
+                    containerColor = Color.White,
+                    title = { Text("Stop HLK Radar?") },
+                    text = { Text("Sensors, beeps, recording and the remote link stop until you open the app again.") },
+                    confirmButton = { Button(onClick = { vm.exit(activity) }) { Text("Stop & exit") } },
+                    dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("Cancel", color = Ink) } },
+                )
+            }
         }
     }
 }

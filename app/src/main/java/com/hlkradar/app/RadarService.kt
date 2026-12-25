@@ -104,6 +104,10 @@ class RadarService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
+            .addAction(
+                0, "Stop",
+                PendingIntent.getBroadcast(this, 1, Intent(this, ExitReceiver::class.java), PendingIntent.FLAG_IMMUTABLE),
+            )
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .apply { if (Build.VERSION.SDK_INT >= 31) setCategory(NotificationCompat.CATEGORY_SERVICE) }
             .build()
