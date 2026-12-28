@@ -36,6 +36,30 @@ class RadarSensor(
     val usingDefaultPassword = MutableStateFlow(false)
     val lastReport = MutableStateFlow(0L)
 
+    // ---- energy: the last hour in memory (2 samples a second), for live graphs ----
+    private val energyBuf = ArrayDeque<com.hlkradar.app.ui.EnergySample>()
+    private var lastEnergyAt = 0L
+    /** Changes whenever new energy data arrives (for redrawing graphs). */
+    val energyVersion = MutableStateFlow(0L)
+    val gates = MutableStateFlow<Pair<IntArray, IntArray>?>(null)
+    val movingThresholds = MutableStateFlow<List<Int>>(emptyList())
+    val stillThresholds = MutableStateFlow<List<Int>>(emptyList())
+    private var engineeringUsers = 0
+
+    fun energySince(ms: Long): List<com.hlkradar.app.ui.EnergySample> {
+        val from = System.currentTimeMillis() - ms
+        return energyBuf.filter { it.ts >= from }
+    }
+
+    /** Turns on engineering mode (energy per gate) while a screen needs it. */
+    fun useEngineering(on: Boolean) {
+        engineeringUsers = (engineeringUsers + if (on) 1 else -1).coerceAtLeast(0)
+        if (connection.value != RadarLink.Conn.CONNECTED) return
+        val want = engineeringUsers > 0
+        link.send(Ld2410.enableConfig(), Ld2410.engineering(want), Ld2410.endConfig())
+        if (!want) gates.value = null
+    }
+
     private var sessionPassword: String? = null
     private var pendingPassword = Ld2410.DEFAULT_PASSWORD
     private var pendingNewPassword: String? = null
@@ -108,13 +132,22 @@ class RadarSensor(
         store.setBluetoothOff(address, false)
         usingDefaultPassword.value = pendingPassword == Ld2410.DEFAULT_PASSWORD
         link.send(Ld2410.enableConfig(), Ld2410.readFirmware(), Ld2410.readMac(), Ld2410.readParams(), Ld2410.endConfig())
+        if (engineeringUsers > 0) link.send(Ld2410.enableConfig(), Ld2410.engineering(true), Ld2410.endConfig())
     }
 
     private fun onFrame(f: Any) {
         when (f) {
             is RadarReport -> {
                 report.value = f
-                lastReport.value = System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                lastReport.value = now
+                if (now - lastEnergyAt >= 500) {
+                    lastEnergyAt = now
+                    energyBuf.addLast(com.hlkradar.app.ui.EnergySample(now, f.movingEnergy.toFloat(), f.stillEnergy.toFloat()))
+                    while (energyBuf.isNotEmpty() && energyBuf.first().ts < now - 3_600_000L) energyBuf.removeFirst()
+                    energyVersion.value = now
+                }
+                if (f.gateMoving != null && f.gateStill != null) gates.value = f.gateMoving to f.gateStill
             }
             is RadarAck -> onAck(f)
         }
@@ -137,6 +170,8 @@ class RadarSensor(
                 Ld2410.parseParams(a.payload)?.let { p ->
                     if (p.maxMovingGate > 0) maxDistanceM.value = p.maxMovingGate * Ld2410.GATE_METERS
                     if (p.timeoutS >= 0) timeoutS.value = p.timeoutS
+                    if (p.movingSens.isNotEmpty()) movingThresholds.value = p.movingSens
+                    if (p.stillSens.isNotEmpty()) stillThresholds.value = p.stillSens
                 }
             }
             Ld2410.CMD_SET_PASSWORD -> {

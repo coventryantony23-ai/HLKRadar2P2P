@@ -7,6 +7,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.animateColor
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -83,20 +85,11 @@ fun HlkRadarApp(vm: RadarEngine, hasPermissions: Boolean, requestPermissions: ()
         Scaffold(
             containerColor = Bg,
             snackbarHost = { SnackbarHost(snackbar) },
-            bottomBar = {
+            topBar = {
                 if (onboarded) {
-                    NavigationBar(containerColor = Color.White) {
-                        listOf("Sensors", "Alerts", "History", "Remote", "Device").forEachIndexed { i, label ->
-                            NavigationBarItem(
-                                selected = tab == i,
-                                onClick = {
-                                    tab = i
-                                    nav.clear()
-                                },
-                                icon = { TabIcon(i, tab == i) },
-                                label = { Text(label, fontSize = 11.sp) },
-                            )
-                        }
+                    TopTabs(tab) {
+                        tab = it
+                        nav.clear()
                     }
                 }
             },
@@ -124,6 +117,7 @@ private fun Route(vm: RadarEngine, nav: Nav, tab: Int) {
         val (name, arg) = top.substringBefore(":") to top.substringAfter(":", "")
         when (name) {
             "radar" -> RadarDetailScreen(vm, nav, arg)
+            "energy" -> EnergyScreen(vm, nav, arg)
             "sensor" -> SensorSettingsScreen(vm, nav, arg)
             "add" -> AddSensorScreen(vm, nav)
             "rules" -> RulesScreen(vm, nav)
@@ -146,6 +140,27 @@ private fun Route(vm: RadarEngine, nav: Nav, tab: Int) {
         2 -> HistoryScreen(vm, onOpenRecording = { nav.go("recording") })
         3 -> RemoteHome(vm, nav)
         else -> DeviceScreen(vm, nav)
+    }
+}
+
+/** Tabs at the top of the screen. */
+@Composable
+private fun TopTabs(selected: Int, onSelect: (Int) -> Unit) {
+    androidx.compose.foundation.layout.Column(Modifier.background(Color.White)) {
+        androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().height(52.dp)) {
+            listOf("Sensors", "Alerts", "History", "Remote", "Device").forEachIndexed { i, label ->
+                val on = selected == i
+                androidx.compose.foundation.layout.Column(
+                    Modifier.weight(1f).fillMaxSize().clickable { onSelect(i) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(label, fontSize = 13.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal, color = if (on) Ink else Muted)
+                    Box(Modifier.padding(top = 6.dp).height(3.dp).fillMaxWidth(0.7f).background(if (on) Ink else Color.Transparent))
+                }
+            }
+        }
+        androidx.compose.material3.HorizontalDivider(color = Line)
     }
 }
 

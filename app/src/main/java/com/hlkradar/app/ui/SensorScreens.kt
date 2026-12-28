@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -426,17 +428,165 @@ fun RadarDetailScreen(vm: RadarEngine, nav: Nav, id: String) {
                 }
             }
         } else {
-            RadarArc(report, alerts, maxM, vm)
-            Legend()
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                ZoneCard(report, zone, alerts, vm)
+            val ev by r.energyVersion.collectAsState()
+            val zoom = rememberChartZoom(id)
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // small radar + small zone tag
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.width(168.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        RadarArc(report, alerts, maxM, vm, Modifier.width(168.dp).height(90.dp))
+                        SmallLegend(alerts, max(maxM, alerts.roseMaxM + 0.25f))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ZoneTag(report, zone, alerts, vm)
+                        Text(report?.stateText ?: "Waiting for data", fontSize = 12.sp, color = Muted)
+                    }
+                }
+                // big energy numbers
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EnergyTile("MOVING\nENERGY", report?.movingEnergy, EnergyMoving, Color(0xFF1E40AF), Modifier.weight(1f))
+                    EnergyTile("STILL\nENERGY", report?.stillEnergy, EnergyStill, Color(0xFF9A3412), Modifier.weight(1f))
+                }
                 StatsRow(report)
+                // live energy graph
                 Panel {
-                    Text("Quick beep switches" + if (key == null) " (shared by all radars)" else "", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Muted)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Energy · last 60 s", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Text("Full graph ›", fontSize = 13.sp, color = Ink, modifier = Modifier.clickable { nav.go("energy:$id") })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("━ moving", fontSize = 11.sp, color = EnergyMoving)
+                        Text("┅ still", fontSize = 11.sp, color = EnergyStill)
+                    }
+                    val now = System.currentTimeMillis()
+                    val samples = remember(ev) { r.energySince(60_000L) }
+                    EnergyChart(samples, now - 60_000L, now, zoom, 200.dp)
+                    ZoomBar(zoom)
+                }
+                Panel {
                     SwitchRow("Beep in range (rose)", alerts.roseEnabled, { vm.updateAlerts(key, alerts.copy(roseEnabled = it)) }, RoseFill to Rose)
                     SwitchRow("Beep very near (red)", alerts.redEnabled, { vm.updateAlerts(key, alerts.copy(redEnabled = it)) }, RedFill to Red)
                 }
                 SecondaryButton("Disconnect") { r.disconnect() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnergyTile(label: String, value: Int?, border: Color, labelColor: Color, modifier: Modifier) {
+    Row(
+        modifier.clip(RoundedCornerShape(12.dp)).background(Color.White).border(2.dp, border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = labelColor, lineHeight = 14.sp, modifier = Modifier.weight(1f))
+        Text(value?.toString() ?: "—", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Ink)
+    }
+}
+
+@Composable
+private fun ZoneTag(report: RadarReport?, zone: Zone, a: AlertSettings, vm: RadarEngine) {
+    val beeping = a.master && ((zone == Zone.RED && a.redEnabled) || (zone == Zone.ROSE && a.roseEnabled))
+    val (bg, border, text) = zoneColors(zone.name)
+    val dist = if (report != null && report.state != 0) "%.2f m".format(vm.targetCm(report, a) / 100f) else "—"
+    Row(
+        Modifier.clip(RoundedCornerShape(8.dp)).background(bg).border(1.dp, if (zone == Zone.FAR) FarStroke else border, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(zoneLabel(zone) + if (beeping) " · BEEPING" else "", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = text)
+        Text(dist, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Ink)
+    }
+}
+
+@Composable
+private fun SmallLegend(a: AlertSettings, range: Float) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        listOf(Triple("%.0f m".format(range), FarFill, FarStroke), Triple("%.1f m".format(a.roseMaxM), RoseFill, Rose), Triple("%.2f".format(a.redMaxM), RedFill, Red)).forEach { (l, f, st) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).background(f).border(1.dp, st))
+                Text(" $l", fontSize = 10.sp, color = Muted)
+            }
+        }
+    }
+}
+
+// ======================================================================
+// Full energy graph for one radar
+// ======================================================================
+
+@Composable
+fun EnergyScreen(vm: RadarEngine, nav: Nav, id: String) {
+    val radars by vm.radars.collectAsState()
+    val sensors by vm.sensors.collectAsState()
+    val r = radars[id]
+    val s = sensors.find { it.id == id }
+    if (r == null || s == null) {
+        Text("Radar removed", Modifier.padding(20.dp))
+        return
+    }
+    val report by r.report.collectAsState()
+    val ev by r.energyVersion.collectAsState()
+    val gates by r.gates.collectAsState()
+    val movThr by r.movingThresholds.collectAsState()
+    val stillThr by r.stillThresholds.collectAsState()
+    var view by rememberSaveable { mutableStateOf(0) }
+    var period by rememberSaveable { mutableStateOf(0) }
+    val periods = listOf(60_000L, 600_000L, 3_600_000L, 86_400_000L)
+    val zoom = rememberChartZoom(period)
+    val gateZoom = rememberChartZoom(id)
+    var dbSamples by remember { mutableStateOf<List<EnergySample>>(emptyList()) }
+
+    DisposableEffect(view) {
+        if (view == 1) r.useEngineering(true)
+        onDispose { if (view == 1) r.useEngineering(false) }
+    }
+    androidx.compose.runtime.LaunchedEffect(period, zoom.zoom > 2f) {
+        if (period == 3) {
+            while (true) {
+                dbSamples = vm.loadEnergy(periods[3], id, (300 * zoom.zoom).toInt().coerceAtMost(4000))
+                kotlinx.coroutines.delay(30_000)
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Header("Energy · ${s.name}", "Signal strength 0–100 from the HLK-LD2410C", onBack = { nav.back() })
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                EnergyTile("MOVING\nENERGY", report?.movingEnergy, EnergyMoving, Color(0xFF1E40AF), Modifier.weight(1f))
+                EnergyTile("STILL\nENERGY", report?.stillEnergy, EnergyStill, Color(0xFF9A3412), Modifier.weight(1f))
+            }
+            ToneChips(listOf("Over time", "Per distance gate"), view) { view = it }
+            if (view == 0) {
+                ToneChips(listOf("Live 1 min", "10 min", "1 h", "24 h"), period) { period = it }
+                Panel {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Energy over time", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Text("━ moving", fontSize = 11.sp, color = EnergyMoving)
+                        Text("┅ still", fontSize = 11.sp, color = EnergyStill)
+                    }
+                    val now = System.currentTimeMillis()
+                    val samples = if (period == 3) dbSamples else remember(ev, period) { r.energySince(periods[period]) }
+                    EnergyChart(samples, now - periods[period], now, zoom, 260.dp)
+                    OverviewStrip(zoom, "Whole period · drag the box")
+                    ZoomBar(zoom)
+                    Hint(if (period == 3) "24 h comes from History (recorded every 5 s while recording is on)." else "Tap the graph to read the values at a moment.")
+                }
+            } else {
+                Panel {
+                    Text("Energy per distance gate (0.75 m each)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("■ moving", fontSize = 11.sp, color = EnergyMoving)
+                        Text("■ still", fontSize = 11.sp, color = EnergyStill)
+                        Text("┅ trigger threshold", fontSize = 11.sp, color = Ink)
+                    }
+                    GateBars(gates?.first, gates?.second, movThr, stillThr, gateZoom, 220.dp)
+                    ZoomBar(gateZoom)
+                    Hint("Gate energies need the radar's engineering mode. It is on while this view is open and turns off when you leave.")
+                }
             }
         }
     }
@@ -450,9 +600,9 @@ fun statusText(c: RadarLink.Conn) = when (c) {
 }
 
 @Composable
-private fun RadarArc(report: RadarReport?, a: AlertSettings, maxM: Float, vm: RadarEngine) {
+private fun RadarArc(report: RadarReport?, a: AlertSettings, maxM: Float, vm: RadarEngine, modifier: Modifier) {
     val range = max(maxM, a.roseMaxM + 0.25f)
-    Canvas(Modifier.fillMaxWidth().height(200.dp).padding(horizontal = 20.dp, vertical = 8.dp)) {
+    Canvas(modifier) {
         val r = min(size.width / 2f, size.height)
         val c = Offset(size.width / 2f, size.height)
         val paint = android.graphics.Paint().apply {
@@ -466,46 +616,23 @@ private fun RadarArc(report: RadarReport?, a: AlertSettings, maxM: Float, vm: Ra
             val sz = Size(rr * 2, rr * 2)
             drawArc(fill, 180f, 180f, true, tl, sz)
             drawArc(stroke, 180f, 180f, true, tl, sz, style = Stroke(2f))
-            paint.color = stroke.toArgb()
-            val tw = paint.measureText(label)
-            drawContext.canvas.nativeCanvas.drawText(label, c.x + rr - tw - 6f, c.y - 6f, paint)
+            if (label.isNotEmpty()) {
+                paint.color = stroke.toArgb()
+                val tw = paint.measureText(label)
+                drawContext.canvas.nativeCanvas.drawText(label, c.x + rr - tw - 6f, c.y - 6f, paint)
+            }
         }
 
-        zoneArc(range, FarFill, FarStroke, "%.1f m".format(range))
-        zoneArc(a.roseMaxM, RoseFill, Rose, "%.2f".format(a.roseMaxM))
-        zoneArc(a.redMaxM, RedFill, Red, "%.2f".format(a.redMaxM))
+        zoneArc(range, FarFill, FarStroke, "")
+        zoneArc(a.roseMaxM, RoseFill, Rose, "")
+        zoneArc(a.redMaxM, RedFill, Red, "")
         drawLine(FarStroke, c, Offset(c.x, c.y - r), strokeWidth = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f)))
         if (report != null && report.state != 0) {
             val y = c.y - r * (vm.targetCm(report, a) / 100f / range).coerceIn(0f, 1f)
-            drawCircle(Ink, 9.dp.toPx(), Offset(c.x, y))
-            drawCircle(Ink, 16.dp.toPx(), Offset(c.x, y), style = Stroke(1.5.dp.toPx()))
+            drawCircle(Ink, 5.dp.toPx(), Offset(c.x, y))
+            drawCircle(Ink, 9.dp.toPx(), Offset(c.x, y), style = Stroke(1.dp.toPx()))
         }
-        drawRect(Ink, Offset(c.x - 15.dp.toPx(), c.y - 8.dp.toPx()), Size(30.dp.toPx(), 8.dp.toPx()))
-    }
-}
-
-@Composable
-private fun Legend() {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.Center) {
-        listOf(Triple("Far", FarFill, FarStroke), Triple("In range", RoseFill, Rose), Triple("Very near", RedFill, Red)).forEach { (l, f, s) ->
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 7.dp)) {
-                Swatch(f, s)
-                Text(" $l", fontSize = 12.sp, color = Muted)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ZoneCard(report: RadarReport?, zone: Zone, a: AlertSettings, vm: RadarEngine) {
-    val beeping = a.master && ((zone == Zone.RED && a.redEnabled) || (zone == Zone.ROSE && a.roseEnabled))
-    val (bg, border, text) = zoneColors(zone.name)
-    Panel(border = if (zone == Zone.FAR) FarStroke else border, borderWidth = 2.dp, background = bg) {
-        Text("ZONE: ${zoneLabel(zone)}" + if (beeping) " · BEEPING" else "", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = text)
-        val dist = if (report != null && report.state != 0) "%.2f m".format(vm.targetCm(report, a) / 100f) else "—"
-        Text(dist, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Ink)
-        val energy = report?.let { if ((it.state and 1) != 0) it.movingEnergy else it.stillEnergy } ?: 0
-        Text("${report?.stateText ?: "Waiting for data"} · energy $energy", fontSize = 12.sp, color = Muted)
+        drawRect(Ink, Offset(c.x - 9.dp.toPx(), c.y - 5.dp.toPx()), Size(18.dp.toPx(), 5.dp.toPx()))
     }
 }
 

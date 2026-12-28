@@ -11,13 +11,14 @@ import android.database.sqlite.SQLiteOpenHelper
  *  events : one row per visit to a zone (start, end, closest distance)
  * Zone codes match Zone.ordinal: 1 far, 2 rose, 3 red.
  */
-class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 1) {
+class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 2) {
 
     companion object {
         const val DB_NAME = "sensor_log.db"
     }
 
     data class Bucket(val ts: Long, val minCm: Int, val maxCm: Int, val zone: Int, val count: Int)
+    data class EnergyBucket(val ts: Long, val moving: Float, val still: Float)
     data class Event(val start: Long, val end: Long, val zone: Int, val minCm: Int, val sensor: String)
 
     init {
@@ -29,9 +30,33 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
         db.execSQL("CREATE INDEX idx_samples_ts ON samples(ts)")
         db.execSQL("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, sensor TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL, zone INTEGER NOT NULL, min_cm INTEGER NOT NULL)")
         db.execSQL("CREATE INDEX idx_events_start ON events(start_ts)")
+        createEnergy(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    private fun createEnergy(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS energy (ts INTEGER NOT NULL, sensor TEXT NOT NULL, moving INTEGER NOT NULL, still INTEGER NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_energy_ts ON energy(sensor, ts)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createEnergy(db)
+    }
+
+    /** HLK radar energy, every few seconds while recording. */
+    fun addEnergy(ts: Long, sensor: String, moving: Int, still: Int) {
+        writableDatabase.execSQL("INSERT INTO energy (ts, sensor, moving, still) VALUES (?, ?, ?, ?)", arrayOf<Any>(ts, sensor, moving, still))
+    }
+
+    /** Highest energy per time bucket (so short movements are not averaged away). */
+    fun energyBuckets(from: Long, to: Long, bucketMs: Long, sensor: String): List<EnergyBucket> {
+        val b = bucketMs.coerceAtLeast(1000L)
+        val out = ArrayList<EnergyBucket>()
+        readableDatabase.rawQuery(
+            "SELECT (ts / $b) * $b AS t, MAX(moving), MAX(still) FROM energy WHERE sensor = ? AND ts >= ? AND ts < ? GROUP BY t ORDER BY t",
+            arrayOf(sensor, from.toString(), to.toString()),
+        ).use { c -> while (c.moveToNext()) out.add(EnergyBucket(c.getLong(0), c.getFloat(1), c.getFloat(2))) }
+        return out
+    }
 
     fun addSample(ts: Long, sensor: String, cm: Int, state: Int, zone: Int) {
         writableDatabase.execSQL(
@@ -59,12 +84,14 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
         val db = writableDatabase
         db.execSQL("DELETE FROM samples WHERE ts < ?", arrayOf<Any>(before))
         db.execSQL("DELETE FROM events WHERE end_ts < ?", arrayOf<Any>(before))
+        db.execSQL("DELETE FROM energy WHERE ts < ?", arrayOf<Any>(before))
     }
 
     fun clear() {
         val db = writableDatabase
         db.execSQL("DELETE FROM samples")
         db.execSQL("DELETE FROM events")
+        db.execSQL("DELETE FROM energy")
         db.execSQL("VACUUM")
     }
 

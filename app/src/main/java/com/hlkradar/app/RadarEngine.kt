@@ -581,6 +581,12 @@ class RadarEngine private constructor(val app: Application) {
         )
     }
 
+    suspend fun loadEnergy(periodMs: Long, sensor: String, points: Int): List<com.hlkradar.app.ui.EnergySample> = withContext(dbDispatcher) {
+        val to = System.currentTimeMillis()
+        log.energyBuckets(to - periodMs, to, (periodMs / points.coerceAtLeast(10)).coerceAtLeast(5000L), sensor)
+            .map { com.hlkradar.app.ui.EnergySample(it.ts, it.moving, it.still) }
+    }
+
     fun clearLog() {
         scope.launch(dbDispatcher) { log.clear() }
         toast("Log cleared")
@@ -609,6 +615,7 @@ class RadarEngine private constructor(val app: Application) {
     /** Once a second: history samples, zone visits, rules, status, pruning. */
     private suspend fun secondLoop() {
         var lastPrune = 0L
+        var lastEnergyLog = 0L
         var lastScanRefresh = SystemClock.elapsedRealtime()
         while (true) {
             val now = System.currentTimeMillis()
@@ -636,6 +643,16 @@ class RadarEngine private constructor(val app: Application) {
                         } else if (cur != null) {
                             log.updateEvent(cur.first, now, cur.third)
                             curEvent.remove(s.id)
+                        }
+                    }
+                    // HLK radar energy every 5 s (for the energy history graph)
+                    if (recTime && now - lastEnergyLog >= 5000L) {
+                        lastEnergyLog = now
+                        radars.value.values.forEach { r ->
+                            val rep = r.report.value
+                            if (r.connection.value == RadarLink.Conn.CONNECTED && rep != null && sensors.value.find { it.id == r.id }?.record == true) {
+                                log.addEnergy(now, r.id, rep.movingEnergy, rep.stillEnergy)
+                            }
                         }
                     }
                     if (now - lastPrune > 3_600_000L) {

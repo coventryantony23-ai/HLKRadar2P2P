@@ -2,6 +2,8 @@
 
 package com.hlkradar.app.ui
 
+import com.hlkradar.app.sensors.SensorType
+
 import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -120,9 +122,19 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(period, filter, refresh, sensorFilter) {
+    val selected = sensors.find { it.id == sensorFilter }
+    val isRadar = selected?.type == SensorType.RADAR
+    val zoom = rememberChartZoom(period to sensorFilter)
+    val zoomedIn = zoom.zoom >= 2f
+    var energy by remember { mutableStateOf<List<EnergySample>?>(null) }
+
+    LaunchedEffect(period, filter, refresh, sensorFilter, zoomedIn) {
         while (true) {
-            data = vm.loadHistory(PERIODS[period], zoneFilter, sensorFilter)
+            if (isRadar && sensorFilter != null) {
+                energy = vm.loadEnergy(PERIODS[period], sensorFilter!!, if (zoomedIn) 2400 else 400)
+            } else {
+                data = vm.loadHistory(PERIODS[period], if (selected != null) null else zoneFilter, sensorFilter, if (zoomedIn) 1200 else 240)
+            }
             delay(10_000)
         }
     }
@@ -167,9 +179,24 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
                 }
             }
             ToneChips(PERIOD_LABELS, period) { period = it }
-            ToneChips(listOf("All ranges", "Red", "Rose", "Far"), filter) { filter = it }
+            if (selected == null) ToneChips(listOf("All ranges", "Red", "Rose", "Far"), filter) { filter = it }
 
-            Panel {
+            if (isRadar) {
+                Panel {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Energy level · ${selected!!.name}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Text("━ moving", fontSize = 11.sp, color = EnergyMoving)
+                        Text("┅ still", fontSize = 11.sp, color = EnergyStill)
+                    }
+                    val to = System.currentTimeMillis()
+                    EnergyChart(energy.orEmpty(), to - PERIODS[period], to, zoom, 240.dp)
+                    OverviewStrip(zoom, "Whole period · drag the box")
+                    ZoomBar(zoom)
+                    Hint("Highest energy in each time step (0–100). Recorded every 5 s while recording is on. Tap the graph to read values.")
+                }
+            } else if (selected != null) {
+                SensorTimeline(data, selected.name, selected.type, zoom, PERIODS[period])
+            } else Panel {
                 Text(
                     when (filter) {
                         1 -> "Very near (red) detections"
@@ -179,10 +206,12 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
                     },
                     fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                 )
-                HistoryChart(data, colors, alerts, maxM, filter, PERIODS[period])
+                HistoryChart(data, colors, alerts, maxM, filter, PERIODS[period], zoom)
+                OverviewStrip(zoom, "Whole period · drag the box")
+                ZoomBar(zoom)
             }
 
-            ZoneSummary(data, colors)
+            if (!isRadar) ZoneSummary(data, colors)
 
             // Colours
             Panel {
@@ -205,9 +234,10 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
             }
 
             // Event list
-            val events = data?.events.orEmpty()
-            Text("ZONE VISITS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Muted)
-            if (events.isEmpty()) {
+            val events = if (isRadar) emptyList() else data?.events.orEmpty()
+            if (!isRadar) Text(if (selected != null) "EVENTS" else "ZONE VISITS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Muted)
+            if (isRadar) {
+            } else if (events.isEmpty()) {
                 Text("Nothing recorded in this period yet.", fontSize = 13.sp, color = Muted)
             } else {
                 val fmt = SimpleDateFormat(if (period <= 1) "HH:mm:ss" else "d MMM HH:mm", Locale.getDefault())
@@ -295,6 +325,7 @@ private fun HistoryChart(
     maxM: Float,
     filter: Int,
     periodMs: Long,
+    z: ChartZoom,
 ) {
     val red = Color(c.red)
     val rose = Color(c.rose)
@@ -302,7 +333,7 @@ private fun HistoryChart(
     val yMax = max(maxM, a.roseMaxM + 0.5f)
     val timeFmt = SimpleDateFormat(if (periodMs <= 86_400_000L) "HH:mm" else "d MMM", Locale.getDefault())
 
-    Canvas(Modifier.fillMaxWidth().height(230.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(230.dp).zoomGestures(z)) {
         val left = 38.dp.toPx()
         val top = 6.dp.toPx()
         val bottom = size.height - 22.dp.toPx()
@@ -338,10 +369,14 @@ private fun HistoryChart(
         // Data
         val buckets = d?.buckets.orEmpty()
         if (d != null && buckets.isNotEmpty()) {
-            val span = (d.to - d.from).toFloat()
-            val stroke = max(2f, w / 240f)
+            val full = (d.to - d.from).toFloat()
+            val vFrom = d.from + (full * z.start).toLong()
+            val span = full / z.zoom
+            val stroke = max(2f, w / 240f * z.zoom).coerceAtMost(10f)
             buckets.forEach { b ->
-                val x = left + w * ((b.ts - d.from) / span).coerceIn(0f, 1f)
+                val f = (b.ts - vFrom) / span
+                if (f < -0.01f || f > 1.01f) return@forEach
+                val x = left + w * f.coerceIn(0f, 1f)
                 val col = when (b.zone) { 3 -> red; 2 -> rose; else -> far }
                 // sensors without distance (door, motion, camera) are drawn in the middle of their zone band
                 val bandMid = when (b.zone) { 3 -> a.redMaxM / 2f; 2 -> (a.redMaxM + a.roseMaxM) / 2f; else -> (a.roseMaxM + yMax) / 2f }
@@ -358,9 +393,13 @@ private fun HistoryChart(
 
         // X labels: start, middle, now
         if (d != null) {
-            val labels = listOf(d.from, (d.from + d.to) / 2, d.to)
+            val full = d.to - d.from
+            val vFrom = d.from + (full * z.start).toLong()
+            val vTo = d.from + (full * z.end).toLong()
+            val fmt = if (z.zoom > 1.5f) SimpleDateFormat(if (vTo - vFrom <= 86_400_000L) "HH:mm" else "d MMM HH:mm", Locale.getDefault()) else timeFmt
+            val labels = listOf(vFrom, (vFrom + vTo) / 2, vTo)
             labels.forEachIndexed { i, t ->
-                val text = if (i == 2) "now" else timeFmt.format(Date(t))
+                val text = if (i == 2 && z.end >= 0.999f) "now" else fmt.format(Date(t))
                 val tw = paint.measureText(text)
                 val x = when (i) {
                     0 -> left
@@ -509,4 +548,50 @@ fun TimeDialog(title: String, initialMin: Int, onDismiss: () -> Unit, onPick: (I
         confirmButton = { Button(onClick = { onPick(state.hour * 60 + state.minute) }) { Text("OK") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Ink) } },
     )
+}
+
+
+/** Detections of a door / motion / camera / BTHome sensor as blocks on a time line. */
+@Composable
+private fun SensorTimeline(d: RadarEngine.HistoryData?, name: String, type: SensorType, z: ChartZoom, periodMs: Long) {
+    val events = d?.events.orEmpty()
+    val word = if (type == SensorType.DOOR) "Opened" else "Detected"
+    val total = events.sumOf { (it.end - it.start) / 1000 + 1 }
+    Panel {
+        Text("$name · detections", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text("$word ${events.size} times · ${if (type == SensorType.DOOR) "open" else "active"} ${duration(total.toInt())}", fontSize = 12.sp, color = Muted)
+        val col = if (type == SensorType.DOOR) Color(0xFF7C3AED) else Ink
+        Canvas(Modifier.fillMaxWidth().height(110.dp).zoomGestures(z)) {
+            val paint = android.graphics.Paint().apply { isAntiAlias = true; textSize = 10.sp.toPx(); color = Muted.toArgb() }
+            val top = 10.dp.toPx()
+            val bottom = size.height - 22.dp.toPx()
+            drawRect(Line.copy(alpha = 0.5f), Offset(0f, top), Size(size.width, bottom - top))
+            if (d == null) return@Canvas
+            val full = (d.to - d.from).toFloat()
+            val vFrom = d.from + (full * z.start).toLong()
+            val span = full / z.zoom
+            events.forEach { e ->
+                val x1 = size.width * ((e.start - vFrom) / span)
+                val x2 = size.width * ((e.end + 1000 - vFrom) / span)
+                if (x2 < 0f || x1 > size.width) return@forEach
+                val a = x1.coerceAtLeast(0f)
+                val b = max(x2.coerceAtMost(size.width), a + 2.dp.toPx())
+                drawRect(col.copy(alpha = 0.75f), Offset(a, top), Size(b - a, bottom - top))
+            }
+            if (events.isEmpty()) {
+                val msg = "No detections in this period"
+                drawContext.canvas.nativeCanvas.drawText(msg, (size.width - paint.measureText(msg)) / 2f, (top + bottom) / 2f, paint)
+            }
+            val vTo = vFrom + span.toLong()
+            val fmt = SimpleDateFormat(if (vTo - vFrom <= 86_400_000L) "HH:mm" else "d MMM HH:mm", Locale.getDefault())
+            listOf(vFrom, (vFrom + vTo) / 2, vTo).forEachIndexed { i, t ->
+                val text = if (i == 2 && z.end >= 0.999f) "now" else fmt.format(Date(t))
+                val tw = paint.measureText(text)
+                val x = when (i) { 0 -> 0f; 1 -> size.width / 2f - tw / 2f; else -> size.width - tw }
+                drawContext.canvas.nativeCanvas.drawText(text, x, size.height - 4.dp.toPx(), paint)
+            }
+        }
+        OverviewStrip(z, "Whole period · drag the box")
+        ZoomBar(z)
+    }
 }
