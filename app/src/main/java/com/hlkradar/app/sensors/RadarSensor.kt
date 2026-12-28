@@ -48,7 +48,7 @@ class RadarSensor(
 
     fun energySince(ms: Long): List<com.hlkradar.app.ui.EnergySample> {
         val from = System.currentTimeMillis() - ms
-        return energyBuf.filter { it.ts >= from }
+        return synchronized(energyBuf) { energyBuf.filter { it.ts >= from } }
     }
 
     /** Turns on engineering mode (energy per gate) while a screen needs it. */
@@ -143,8 +143,10 @@ class RadarSensor(
                 lastReport.value = now
                 if (now - lastEnergyAt >= 500) {
                     lastEnergyAt = now
-                    energyBuf.addLast(com.hlkradar.app.ui.EnergySample(now, f.movingEnergy.toFloat(), f.stillEnergy.toFloat()))
-                    while (energyBuf.isNotEmpty() && energyBuf.first().ts < now - 3_600_000L) energyBuf.removeFirst()
+                    synchronized(energyBuf) {
+                        energyBuf.addLast(com.hlkradar.app.ui.EnergySample(now, f.movingEnergy.toFloat(), f.stillEnergy.toFloat()))
+                        while (energyBuf.isNotEmpty() && energyBuf.first().ts < now - 3_600_000L) energyBuf.removeFirst()
+                    }
                     energyVersion.value = now
                 }
                 if (f.gateMoving != null && f.gateStill != null) gates.value = f.gateMoving to f.gateStill
