@@ -11,14 +11,14 @@ import android.database.sqlite.SQLiteOpenHelper
  *  events : one row per visit to a zone (start, end, closest distance)
  * Zone codes match Zone.ordinal: 1 far, 2 rose, 3 red.
  */
-class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 2) {
+class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 3) {
 
     companion object {
         const val DB_NAME = "sensor_log.db"
     }
 
     data class Bucket(val ts: Long, val minCm: Int, val maxCm: Int, val zone: Int, val count: Int)
-    data class EnergyBucket(val ts: Long, val moving: Float, val still: Float)
+    data class EnergyBucket(val ts: Long, val moving: Float, val still: Float, val avgMoving: Float, val avgStill: Float)
     data class Event(val start: Long, val end: Long, val zone: Int, val minCm: Int, val sensor: String)
 
     init {
@@ -36,10 +36,38 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
     private fun createEnergy(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS energy (ts INTEGER NOT NULL, sensor TEXT NOT NULL, moving INTEGER NOT NULL, still INTEGER NOT NULL)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_energy_ts ON energy(sensor, ts)")
+        createEnergyMinutes(db)
+    }
+
+    /** One row per radar per minute (peak + average), kept for a year. */
+    private fun createEnergyMinutes(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS energy_min (ts INTEGER NOT NULL, sensor TEXT NOT NULL, mmax INTEGER NOT NULL, smax INTEGER NOT NULL, mavg REAL NOT NULL, savg REAL NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_energy_min_ts ON energy_min(sensor, ts)")
+    }
+
+    fun addEnergyMinute(ts: Long, sensor: String, mmax: Int, smax: Int, mavg: Float, savg: Float) {
+        writableDatabase.execSQL("INSERT INTO energy_min (ts, sensor, mmax, smax, mavg, savg) VALUES (?, ?, ?, ?, ?, ?)", arrayOf<Any>(ts, sensor, mmax, smax, mavg, savg))
+    }
+
+    /** Raw 5-second energy is kept for a week; the per-minute table for a year. */
+    fun pruneEnergy(now: Long) {
+        writableDatabase.execSQL("DELETE FROM energy WHERE ts < ?", arrayOf<Any>(now - 8 * 86_400_000L))
+        writableDatabase.execSQL("DELETE FROM energy_min WHERE ts < ?", arrayOf<Any>(now - 370 * 86_400_000L))
+    }
+
+    fun oldestEnergy(sensor: String): Long? {
+        readableDatabase.rawQuery("SELECT MIN(ts) FROM energy_min WHERE sensor = ?", arrayOf(sensor)).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+        }
+        readableDatabase.rawQuery("SELECT MIN(ts) FROM energy WHERE sensor = ?", arrayOf(sensor)).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+        }
+        return null
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createEnergy(db)
+        if (oldVersion < 3) createEnergyMinutes(db)
     }
 
     /** HLK radar energy, every few seconds while recording. */
@@ -51,10 +79,15 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
     fun energyBuckets(from: Long, to: Long, bucketMs: Long, sensor: String): List<EnergyBucket> {
         val b = bucketMs.coerceAtLeast(1000L)
         val out = ArrayList<EnergyBucket>()
-        readableDatabase.rawQuery(
-            "SELECT (ts / $b) * $b AS t, MAX(moving), MAX(still) FROM energy WHERE sensor = ? AND ts >= ? AND ts < ? GROUP BY t ORDER BY t",
-            arrayOf(sensor, from.toString(), to.toString()),
-        ).use { c -> while (c.moveToNext()) out.add(EnergyBucket(c.getLong(0), c.getFloat(1), c.getFloat(2))) }
+        val args = arrayOf(sensor, from.toString(), to.toString())
+        val sql = if (b < 60_000L || from > System.currentTimeMillis() - 7 * 86_400_000L && b < 300_000L) {
+            "SELECT (ts / $b) * $b AS t, MAX(moving), MAX(still), AVG(moving), AVG(still) FROM energy WHERE sensor = ? AND ts >= ? AND ts < ? GROUP BY t ORDER BY t"
+        } else {
+            "SELECT (ts / $b) * $b AS t, MAX(mmax), MAX(smax), AVG(mavg), AVG(savg) FROM energy_min WHERE sensor = ? AND ts >= ? AND ts < ? GROUP BY t ORDER BY t"
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) out.add(EnergyBucket(c.getLong(0), c.getFloat(1), c.getFloat(2), c.getFloat(3), c.getFloat(4)))
+        }
         return out
     }
 
@@ -84,7 +117,6 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
         val db = writableDatabase
         db.execSQL("DELETE FROM samples WHERE ts < ?", arrayOf<Any>(before))
         db.execSQL("DELETE FROM events WHERE end_ts < ?", arrayOf<Any>(before))
-        db.execSQL("DELETE FROM energy WHERE ts < ?", arrayOf<Any>(before))
     }
 
     fun clear() {
@@ -92,6 +124,7 @@ class RadarLog(private val context: Context) : SQLiteOpenHelper(context, DB_NAME
         db.execSQL("DELETE FROM samples")
         db.execSQL("DELETE FROM events")
         db.execSQL("DELETE FROM energy")
+        db.execSQL("DELETE FROM energy_min")
         db.execSQL("VACUUM")
     }
 

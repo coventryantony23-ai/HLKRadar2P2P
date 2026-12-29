@@ -45,6 +45,8 @@ data class RecordSettings(
     val endMin: Int = 6 * 60,
     val timerEnd: Long = 0L,
     val retentionDays: Int = 30,
+    /** HLK radar energy is saved 24/7 for a year, separate from the detection schedule. */
+    val energyAlways: Boolean = true,
 )
 
 data class GraphColors(
@@ -139,11 +141,13 @@ class Store(context: Context) {
         endMin = prefs.getInt("r_end", 6 * 60),
         timerEnd = prefs.getLong("r_timer_end", 0L),
         retentionDays = prefs.getInt("r_keep_days", 30),
+        energyAlways = prefs.getBoolean("r_energy_always", true),
     )
 
     fun saveRecord(r: RecordSettings) {
         prefs.edit().putBoolean("r_enabled", r.enabled).putInt("r_mode", r.mode).putInt("r_start", r.startMin)
-            .putInt("r_end", r.endMin).putLong("r_timer_end", r.timerEnd).putInt("r_keep_days", r.retentionDays).apply()
+            .putInt("r_end", r.endMin).putLong("r_timer_end", r.timerEnd).putInt("r_keep_days", r.retentionDays)
+            .putBoolean("r_energy_always", r.energyAlways).apply()
     }
 
     fun loadColors(): GraphColors {

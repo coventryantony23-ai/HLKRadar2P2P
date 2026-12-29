@@ -168,7 +168,17 @@ fun EnergyChart(
     val vFrom = from + (span * z.start).toLong()
     val vTo = from + (span * z.end).toLong()
     val vSpan = (vTo - vFrom).coerceAtLeast(1L)
-    val fmt = SimpleDateFormat(if (vSpan <= 2 * 3_600_000L) "HH:mm:ss" else if (vSpan <= 86_400_000L) "HH:mm" else "d MMM HH:mm", Locale.getDefault())
+    val fmt = SimpleDateFormat(
+        when {
+            vSpan <= 2 * 3_600_000L -> "HH:mm:ss"
+            vSpan <= 26 * 3_600_000L -> "d MMM HH:mm"
+            vSpan <= 4 * 86_400_000L -> "EEE d MMM HH:mm"
+            vSpan <= 60 * 86_400_000L -> "EEE d MMM"
+            else -> "d MMM yyyy"
+        },
+        Locale.getDefault(),
+    )
+    val readFmt = SimpleDateFormat(if (vSpan <= 2 * 3_600_000L) "d MMM HH:mm:ss" else "d MMM yyyy HH:mm", Locale.getDefault())
 
     Canvas(
         Modifier.fillMaxWidth().height(height).zoomGestures(z)
@@ -228,7 +238,7 @@ fun EnergyChart(
             if (near != null) {
                 val px = x(near.ts)
                 drawLine(Ink, Offset(px, top), Offset(px, bottom), strokeWidth = 1.5f)
-                val label = "${fmt.format(Date(near.ts))}  M ${near.moving.roundToInt()} · S ${near.still.roundToInt()}"
+                val label = "${readFmt.format(Date(near.ts))}  M ${near.moving.roundToInt()} · S ${near.still.roundToInt()}"
                 val tw = paint.measureText(label) + 12.dp.toPx()
                 val bx = (px + 6.dp.toPx()).coerceAtMost(size.width - tw)
                 drawRoundRect(Ink, Offset(bx, top + 4.dp.toPx()), Size(tw, 22.dp.toPx()), androidx.compose.ui.geometry.CornerRadius(6.dp.toPx()))

@@ -2,6 +2,8 @@
 
 package com.hlkradar.app.ui
 
+import kotlinx.coroutines.flow.collectLatest
+
 import com.hlkradar.app.sensors.SensorType
 
 import android.content.Intent
@@ -74,6 +76,17 @@ import kotlin.math.max
 
 private val PERIODS = listOf(3_600_000L, 86_400_000L, 7 * 86_400_000L, 30 * 86_400_000L)
 private val PERIOD_LABELS = listOf("1 h", "24 h", "7 days", "30 days")
+private val E_PERIODS = listOf(3_600_000L, 86_400_000L, 7 * 86_400_000L, 30 * 86_400_000L, 365 * 86_400_000L)
+private val E_PERIOD_LABELS = listOf("1 h", "Day", "Week", "Month", "Year")
+
+private fun rangeText(from: Long, to: Long, p: Int): String {
+    val l = Locale.getDefault()
+    return when (p) {
+        0 -> SimpleDateFormat("EEE d MMM yyyy", l).format(Date(from)) + "  " + SimpleDateFormat("HH:mm", l).format(Date(from)) + "–" + SimpleDateFormat("HH:mm", l).format(Date(to))
+        1 -> SimpleDateFormat("EEE d MMM HH:mm", l).format(Date(from)) + " – " + SimpleDateFormat("EEE d MMM yyyy HH:mm", l).format(Date(to))
+        else -> SimpleDateFormat("d MMM yyyy", l).format(Date(from)) + " – " + SimpleDateFormat("d MMM yyyy", l).format(Date(to))
+    }
+}
 
 private val PALETTE = listOf(
     0xFFDC2626, 0xFFEA580C, 0xFFD97706, 0xFFCA8A04, 0xFF16A34A, 0xFF0D9488,
@@ -127,11 +140,36 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
     val zoom = rememberChartZoom(period to sensorFilter)
     val zoomedIn = zoom.zoom >= 2f
     var energy by remember { mutableStateOf<List<EnergySample>?>(null) }
+    var ePeriod by rememberSaveable { mutableIntStateOf(1) }
+    var eBack by rememberSaveable { mutableIntStateOf(0) } // how many periods back from now
+    var eAverage by rememberSaveable { mutableStateOf(false) }
+    var oldest by remember { mutableStateOf<Long?>(null) }
+    val eNow = remember(ePeriod, eBack, refresh) { System.currentTimeMillis() }
+    val eTo = eNow - eBack * E_PERIODS[ePeriod]
+    val eFrom = eTo - E_PERIODS[ePeriod]
+    val eZoom = rememberChartZoom(listOf(ePeriod, eBack, sensorFilter))
+
+    if (isRadar && sensorFilter != null) {
+        LaunchedEffect(sensorFilter, ePeriod, eBack, eAverage, refresh) {
+            oldest = vm.oldestEnergy(sensorFilter!!)
+            androidx.compose.runtime.snapshotFlow { eZoom.start to eZoom.end }.collectLatest { (a, b) ->
+                delay(200)
+                while (true) {
+                    val span = eTo - eFrom
+                    val vFrom = eFrom + (span * a).toLong()
+                    val vTo = eFrom + (span * b).toLong()
+                    val pad = (vTo - vFrom) / 20
+                    energy = vm.loadEnergyRange(vFrom - pad, vTo + pad, sensorFilter!!, 500, eAverage)
+                    delay(if (eBack == 0) 15_000 else 600_000)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(period, filter, refresh, sensorFilter, zoomedIn) {
         while (true) {
             if (isRadar && sensorFilter != null) {
-                energy = vm.loadEnergy(PERIODS[period], sensorFilter!!, if (zoomedIn) 2400 else 400)
+                // energy is loaded above
             } else {
                 data = vm.loadHistory(PERIODS[period], if (selected != null) null else zoneFilter, sensorFilter, if (zoomedIn) 1200 else 240)
             }
@@ -178,7 +216,9 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
                     sensorFilter = if (it == 0) null else sensors[it - 1].id
                 }
             }
-            ToneChips(PERIOD_LABELS, period) { period = it }
+            if (isRadar) {
+                ToneChips(E_PERIOD_LABELS, ePeriod) { ePeriod = it; eBack = 0 }
+            } else ToneChips(PERIOD_LABELS, period) { period = it }
             if (selected == null) ToneChips(listOf("All ranges", "Red", "Rose", "Far"), filter) { filter = it }
 
             if (isRadar) {
@@ -188,11 +228,31 @@ fun HistoryScreen(vm: RadarEngine, onOpenRecording: () -> Unit) {
                         Text("━ moving", fontSize = 11.sp, color = EnergyMoving)
                         Text("┅ still", fontSize = 11.sp, color = EnergyStill)
                     }
-                    val to = System.currentTimeMillis()
-                    EnergyChart(energy.orEmpty(), to - PERIODS[period], to, zoom, 240.dp)
-                    OverviewStrip(zoom, "Whole period · drag the box")
-                    ZoomBar(zoom)
-                    Hint("Highest energy in each time step (0–100). Recorded every 5 s while recording is on. Tap the graph to read values.")
+                    // date + previous / next
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { eBack++ }) { Text("‹ Earlier", color = Ink) }
+                        Text(rangeText(eFrom, eTo, ePeriod), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { if (eBack > 0) eBack-- }, enabled = eBack > 0) { Text("Later ›", color = if (eBack > 0) Ink else Line) }
+                    }
+                    ToneChips(listOf("Peak", "Average"), if (eAverage) 1 else 0) { eAverage = it == 1 }
+                    EnergyChart(energy.orEmpty(), eFrom, eTo, eZoom, 260.dp, showNow = eBack == 0)
+                    OverviewStrip(eZoom, "Whole period · drag the box")
+                    ZoomBar(eZoom)
+                    val list = energy.orEmpty()
+                    if (list.isNotEmpty()) {
+                        val peak = list.maxBy { it.moving }
+                        val dfmt = SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault())
+                        Text(
+                            "Highest moving ${peak.moving.toInt()} on ${dfmt.format(Date(peak.ts))} · average moving ${"%.0f".format(list.map { it.moving }.average())}, still ${"%.0f".format(list.map { it.still }.average())}",
+                            fontSize = 12.sp, color = Ink,
+                        )
+                    }
+                    SwitchRow("Save radar energy 24/7 (kept 1 year)", rec.energyAlways, { vm.updateRecord(rec.copy(energyAlways = it)) })
+                    Hint(
+                        (if (eAverage) "Average" else "Highest") + " energy (0–100) in each time step. Saved every second while the radar is connected, " +
+                            (if (rec.energyAlways) "24 hours a day" else "only during the recording time") + ". Detailed points for the last week, minute summaries for a year." +
+                            (oldest?.let { " Saved since " + SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault()).format(Date(it)) + "." } ?: " Nothing saved yet — keep the radar connected."),
+                    )
                 }
             } else if (selected != null) {
                 SensorTimeline(data, selected.name, selected.type, zoom, PERIODS[period])

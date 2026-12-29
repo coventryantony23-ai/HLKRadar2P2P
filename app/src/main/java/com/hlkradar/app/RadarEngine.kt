@@ -581,11 +581,18 @@ class RadarEngine private constructor(val app: Application) {
         )
     }
 
-    suspend fun loadEnergy(periodMs: Long, sensor: String, points: Int): List<com.hlkradar.app.ui.EnergySample> = withContext(dbDispatcher) {
+    suspend fun loadEnergy(periodMs: Long, sensor: String, points: Int): List<com.hlkradar.app.ui.EnergySample> {
         val to = System.currentTimeMillis()
-        log.energyBuckets(to - periodMs, to, (periodMs / points.coerceAtLeast(10)).coerceAtLeast(5000L), sensor)
-            .map { com.hlkradar.app.ui.EnergySample(it.ts, it.moving, it.still) }
+        return loadEnergyRange(to - periodMs, to, sensor, points, false)
     }
+
+    /** Energy between two times; peak (highest) or average per time step. */
+    suspend fun loadEnergyRange(from: Long, to: Long, sensor: String, points: Int, average: Boolean): List<com.hlkradar.app.ui.EnergySample> = withContext(dbDispatcher) {
+        log.energyBuckets(from, to, ((to - from) / points.coerceAtLeast(10)).coerceAtLeast(5000L), sensor)
+            .map { if (average) com.hlkradar.app.ui.EnergySample(it.ts, it.avgMoving, it.avgStill) else com.hlkradar.app.ui.EnergySample(it.ts, it.moving, it.still) }
+    }
+
+    suspend fun oldestEnergy(sensor: String): Long? = withContext(dbDispatcher) { log.oldestEnergy(sensor) }
 
     fun clearLog() {
         scope.launch(dbDispatcher) { log.clear() }
@@ -611,6 +618,12 @@ class RadarEngine private constructor(val app: Application) {
     }
 
     private val curEvent = HashMap<String, Triple<Long, Zone, Int>>() // sensor -> (event id, zone, min cm)
+
+    private class EnergyAcc(val minute: Long) {
+        var n = 0; var mMax = 0; var sMax = 0; var mSum = 0f; var sSum = 0f
+        fun add(m: Int, s: Int) { n++; mMax = maxOf(mMax, m); sMax = maxOf(sMax, s); mSum += m; sSum += s }
+    }
+    private val energyAcc = HashMap<String, EnergyAcc>()
 
     /** Once a second: history samples, zone visits, rules, status, pruning. */
     private suspend fun secondLoop() {
@@ -645,19 +658,30 @@ class RadarEngine private constructor(val app: Application) {
                             curEvent.remove(s.id)
                         }
                     }
-                    // HLK radar energy every 5 s (for the energy history graph)
-                    if (recTime && now - lastEnergyLog >= 5000L) {
-                        lastEnergyLog = now
-                        radars.value.values.forEach { r ->
-                            val rep = r.report.value
-                            if (r.connection.value == RadarLink.Conn.CONNECTED && rep != null && sensors.value.find { it.id == r.id }?.record == true) {
-                                log.addEnergy(now, r.id, rep.movingEnergy, rep.stillEnergy)
-                            }
+                    // HLK radar energy, 24/7 (separate from the detection schedule):
+                    // every second into a per-minute summary, every 5 s as raw points
+                    val energyOn = recordSettings.value.energyAlways || recTime
+                    val raw5 = now - lastEnergyLog >= 5000L
+                    if (raw5) lastEnergyLog = now
+                    val minute = now / 60_000L * 60_000L
+                    radars.value.values.forEach { r ->
+                        val rep = r.report.value
+                        val fresh = r.connection.value == RadarLink.Conn.CONNECTED && rep != null && now - r.lastReport.value < 5000L
+                        val acc = energyAcc[r.id]
+                        if (acc != null && acc.minute != minute) {
+                            if (acc.n > 0) log.addEnergyMinute(acc.minute, r.id, acc.mMax, acc.sMax, acc.mSum / acc.n, acc.sSum / acc.n)
+                            energyAcc.remove(r.id)
+                        }
+                        if (energyOn && fresh && rep != null) {
+                            val a = energyAcc.getOrPut(r.id) { EnergyAcc(minute) }
+                            a.add(rep.movingEnergy, rep.stillEnergy)
+                            if (raw5) log.addEnergy(now, r.id, rep.movingEnergy, rep.stillEnergy)
                         }
                     }
                     if (now - lastPrune > 3_600_000L) {
                         lastPrune = now
                         log.prune(now - recordSettings.value.retentionDays * 86_400_000L)
+                        log.pruneEnergy(now)
                     }
                 }
             } catch (_: Exception) {
