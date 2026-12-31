@@ -72,7 +72,37 @@ class RadarLink(private val context: Context) {
             return
         }
         connection.value = Conn.CONNECTING
+        servicesAsked = false
+        refreshed = false
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        val g = gatt
+        // some phones never report the connection: try again after 20 s
+        main.postDelayed({
+            if (gatt === g && connection.value == Conn.CONNECTING && !userDisconnect) {
+                closeGatt()
+                if (retries < MAX_RETRIES) { retries++; connect(address, auto = true) } else {
+                    connection.value = Conn.DISCONNECTED
+                    messages.tryEmit("Could not connect to the radar. Make sure no other phone is connected to it.")
+                }
+            }
+        }, 20_000)
+    }
+
+    private var servicesAsked = false
+    private var refreshed = false
+
+    private fun askServices(g: BluetoothGatt) {
+        if (g != gatt || servicesAsked) return
+        servicesAsked = true
+        if (!g.discoverServices()) main.postDelayed({ if (g == gatt) g.discoverServices() }, 1_000)
+    }
+
+    /** Clears Android's cached list of services (helps when a phone remembers an old one). */
+    private fun refreshCache(g: BluetoothGatt): Boolean = try {
+        val m = g.javaClass.getMethod("refresh")
+        m.invoke(g) as? Boolean ?: false
+    } catch (_: Exception) {
+        false
     }
 
     fun disconnect() {
@@ -164,7 +194,13 @@ class RadarLink(private val context: Context) {
             main.post {
                 if (g != gatt) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    if (!g.requestMtu(185)) g.discoverServices()
+                    // wait a moment (older chips fail if asked straight away); if the MTU answer
+                    // never comes, discover the services anyway
+                    main.postDelayed({
+                        if (g != gatt) return@postDelayed
+                        if (!g.requestMtu(185)) askServices(g)
+                        else main.postDelayed({ askServices(g) }, 2_000)
+                    }, 600)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     closeGatt()
                     val address = deviceAddress
@@ -182,7 +218,7 @@ class RadarLink(private val context: Context) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            main.post { if (g == gatt) g.discoverServices() }
+            main.post { askServices(g) }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
@@ -191,6 +227,13 @@ class RadarLink(private val context: Context) {
                 val service = g.getService(SERVICE_UUID)
                 val notify = service?.getCharacteristic(NOTIFY_UUID)
                 val write = service?.getCharacteristic(WRITE_UUID)
+                if ((notify == null || write == null) && !refreshed) {
+                    // the phone may be showing an old cached service list: clear it and look again
+                    refreshed = true
+                    refreshCache(g)
+                    main.postDelayed({ if (g == gatt) g.discoverServices() }, 800)
+                    return@post
+                }
                 if (notify == null || write == null) {
                     messages.tryEmit("This device is not an HLK radar")
                     disconnect()
@@ -201,6 +244,8 @@ class RadarLink(private val context: Context) {
                 val cccd = notify.getDescriptor(CCCD_UUID)
                 if (cccd != null) {
                     writeDescriptor(g, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    // some phones never confirm this write: carry on anyway
+                    main.postDelayed({ if (g == gatt && connection.value != Conn.CONNECTED) ready() }, 2_000)
                 } else {
                     ready()
                 }

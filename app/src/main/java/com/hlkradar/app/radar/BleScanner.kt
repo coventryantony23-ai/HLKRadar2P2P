@@ -30,6 +30,10 @@ class BleScanner(private val context: Context) {
     )
 
     val found = MutableStateFlow<List<Found>>(emptyList())
+    /** How many Bluetooth devices the last scan saw (to tell "scan works" from "radar not seen"). */
+    val seenCount = MutableStateFlow(0)
+    private val radarUuid = ParcelUuid.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
+    private val seen = HashSet<String>()
     val scanning = MutableStateFlow(false)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -54,12 +58,16 @@ class BleScanner(private val context: Context) {
         } catch (_: SecurityException) {
             null
         }
-        val isRadar = name != null && (name.contains("HLK", true) || name.contains("2410"))
-        if (name == null && bt == null) return
-        val item = Found(address, name ?: "BTHome sensor", result.rssi, isRadar, bt)
+        val hasRadarService = record?.serviceUuids?.contains(radarUuid) == true
+        val isRadar = hasRadarService || (name != null && (name.contains("HLK", true) || name.contains("2410") || name.contains("LD24", true)))
         main.post {
-            val list = found.value.filter { it.address != item.address } + item
-            found.value = list.sortedByDescending { it.rssi }
+            if (seen.add(address)) seenCount.value = seen.size
+            val old = found.value.find { it.address == address }
+            // some phones only get the name in some packets: keep the best we have
+            val bestName = name ?: old?.name?.takeIf { !it.startsWith("Unknown") } ?: if (bt != null) "BTHome sensor" else "Unknown device"
+            val item = Found(address, bestName, result.rssi, isRadar || old?.isRadar == true, bt ?: old?.bthome)
+            val list = found.value.filter { it.address != address } + item
+            found.value = list.sortedWith(compareByDescending<Found> { it.isRadar }.thenByDescending { it.rssi })
         }
     }
 
@@ -78,14 +86,36 @@ class BleScanner(private val context: Context) {
         override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach { handle(it, false) }
     }
 
+    /** Android 11 and older return no scan results at all while Location is off. */
+    fun locationNeededAndOff(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 31) return false
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager ?: return false
+        return !androidx.core.location.LocationManagerCompat.isLocationEnabled(lm)
+    }
+
+    private var lastStart = 0L
+
     fun startDiscovery() {
         val scanner = adapter?.bluetoothLeScanner
         if (!bluetoothEnabled || scanner == null) {
             messages.tryEmit("Turn on Bluetooth first")
             return
         }
-        stopDiscovery()
+        if (locationNeededAndOff()) {
+            messages.tryEmit("Turn on Location (GPS) – Android 11 needs it to find Bluetooth devices")
+        }
+        if (scanning.value) return
+        // Android blocks apps that start more than 5 scans in 30 s (silently: no results)
+        val wait = 6_500L - (android.os.SystemClock.elapsedRealtime() - lastStart)
+        if (wait > 0) {
+            scanning.value = true
+            main.postDelayed({ scanning.value = false; startDiscovery() }, wait)
+            return
+        }
+        lastStart = android.os.SystemClock.elapsedRealtime()
         found.value = emptyList()
+        seen.clear()
+        seenCount.value = 0
         scanning.value = true
         try {
             scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), discoveryCallback)
@@ -94,7 +124,7 @@ class BleScanner(private val context: Context) {
             messages.tryEmit("Could not start scan: ${e.message}")
             return
         }
-        main.postDelayed({ stopDiscovery() }, 12_000)
+        main.postDelayed({ stopDiscovery() }, 15_000)
     }
 
     fun stopDiscovery() {

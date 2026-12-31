@@ -234,6 +234,18 @@ fun AddSensorScreen(vm: RadarEngine, nav: Nav) {
                     if (scanning) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Ink)
                 }
                 SecondaryButton(if (scanning) "Scanning…" else "Scan for ${type.label.lowercase()}") { vm.scanner.startDiscovery() }
+                val seenCount by vm.scanner.seenCount.collectAsState()
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                if (vm.scanner.locationNeededAndOff()) {
+                    Panel(border = Red) {
+                        Text("Location is off", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Red)
+                        Hint("On Android 11 and older, phones can't find Bluetooth devices unless Location (GPS) is on.")
+                        SecondaryButton("Open Location settings") {
+                            try { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)) } catch (_: Exception) {}
+                        }
+                    }
+                }
+                if (!scanning && seenCount > 0) Hint("The scan saw $seenCount Bluetooth devices." + if (type == SensorType.RADAR && found.none { it.isRadar }) " No radar among them – tick \"Show all\" below, or enter the radar's address by hand." else "")
                 val list = found.filter { f ->
                     when (type) {
                         SensorType.RADAR -> f.isRadar || showAll
@@ -278,6 +290,22 @@ fun AddSensorScreen(vm: RadarEngine, nav: Nav) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.material3.Checkbox(checked = showAll, onCheckedChange = { showAll = it })
                     Hint("Show all Bluetooth devices")
+                }
+                if (type == SensorType.RADAR) {
+                    var manual by rememberSaveable { mutableStateOf("") }
+                    val clean = manual.uppercase().replace("-", ":").trim()
+                    val valid = Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$").matches(clean)
+                    Panel {
+                        Text("Or enter the radar's address", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Hint("Like 1A:2B:3C:4D:5E:6F. You can see it in the HLKRadar app, or in this app on your other phone (Sensors → radar → settings).")
+                        TextFieldRow("Address (MAC)", manual) { manual = it.take(17) }
+                        SecondaryButton(if (valid) "Use this address" else "Type a full address") {
+                            if (valid) {
+                                address = clean
+                                if (name.isBlank()) name = "Radar ${clean.takeLast(5).replace(":", "")}"
+                            }
+                        }
+                    }
                 }
             } else {
                 Hint("Uses this phone's camera to watch for movement. You'll set the detection areas next.")
