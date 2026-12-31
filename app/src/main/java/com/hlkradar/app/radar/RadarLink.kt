@@ -56,7 +56,16 @@ class RadarLink(private val context: Context) {
 
     private val adapter get() = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
+    private fun log(m: String) = android.util.Log.i("HLKRadar", m)
+
     fun connect(address: String, auto: Boolean = false) {
+        // never cancel an attempt that is already running for the same radar
+        if (!auto && gatt != null && deviceAddress == address &&
+            (connection.value == Conn.CONNECTING || connection.value == Conn.CONNECTED)
+        ) {
+            log("connect $address: already ${connection.value}, ignored")
+            return
+        }
         closeGatt()
         userDisconnect = false
         if (!auto) retries = 0
@@ -74,7 +83,10 @@ class RadarLink(private val context: Context) {
         connection.value = Conn.CONNECTING
         servicesAsked = false
         refreshed = false
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        // every second retry uses Android's "auto connect", which works better on some slow chips
+        val useAuto = retries % 2 == 1
+        log("connect $address try ${retries + 1} autoConnect=$useAuto")
+        gatt = device.connectGatt(context, useAuto, callback, BluetoothDevice.TRANSPORT_LE)
         val g = gatt
         // some phones never report the connection: try again after 20 s
         main.postDelayed({
@@ -85,7 +97,7 @@ class RadarLink(private val context: Context) {
                     messages.tryEmit("Could not connect to the radar. Make sure no other phone is connected to it.")
                 }
             }
-        }, 20_000)
+        }, if (useAuto) 40_000 else 25_000)
     }
 
     private var servicesAsked = false
@@ -132,6 +144,7 @@ class RadarLink(private val context: Context) {
     }
 
     private fun ready() {
+        log("radar ready")
         connection.value = Conn.CONNECTED
         retries = 0
         onReady?.invoke()
@@ -191,6 +204,7 @@ class RadarLink(private val context: Context) {
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            log("connection state=$newState status=$status")
             main.post {
                 if (g != gatt) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -218,10 +232,12 @@ class RadarLink(private val context: Context) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            log("mtu $mtu status=$status")
             main.post { askServices(g) }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            log("services status=$status: ${g.services.map { it.uuid.toString().substring(4, 8) }}")
             main.post {
                 if (g != gatt) return@post
                 val service = g.getService(SERVICE_UUID)

@@ -172,8 +172,9 @@ class RadarEngine private constructor(val app: Application) {
     }
 
     fun addSensor(info: SensorInfo) {
+        scanner.stopDiscovery() // scanning slows down connecting on some phones
         saveSensors(sensors.value.filter { it.id != info.id } + info)
-        radars.value[info.id]?.connect()
+        // the new radar connects by itself (rebuildRadars) - don't start a second attempt here
     }
 
     fun updateSensor(info: SensorInfo) {
