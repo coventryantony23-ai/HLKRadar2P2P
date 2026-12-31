@@ -31,7 +31,7 @@ class RadarLink(private val context: Context) {
         val NOTIFY_UUID: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
         val WRITE_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        private const val MAX_RETRIES = 5
+        private const val MAX_RETRIES = 8
     }
 
     enum class Conn { DISCONNECTED, CONNECTING, CONNECTED, AUTH_FAILED }
@@ -60,7 +60,7 @@ class RadarLink(private val context: Context) {
 
     fun connect(address: String, auto: Boolean = false) {
         // never cancel an attempt that is already running for the same radar
-        if (!auto && gatt != null && deviceAddress == address &&
+        if (!auto && deviceAddress == address && (gatt != null || scanCb != null) &&
             (connection.value == Conn.CONNECTING || connection.value == Conn.CONNECTED)
         ) {
             log("connect $address: already ${connection.value}, ignored")
@@ -83,21 +83,90 @@ class RadarLink(private val context: Context) {
         connection.value = Conn.CONNECTING
         servicesAsked = false
         refreshed = false
-        // every second retry uses Android's "auto connect", which works better on some slow chips
-        val useAuto = retries % 2 == 1
-        log("connect $address try ${retries + 1} autoConnect=$useAuto")
-        gatt = device.connectGatt(context, useAuto, callback, BluetoothDevice.TRANSPORT_LE)
+        // Ways to connect, changed on each retry. Some phones (e.g. ZTE / Unisoc, Android 11)
+        // only connect right after they have just seen the radar's broadcast.
+        //  0: scan, connect the moment the radar is seen      1: same, with auto-connect
+        //  2: connect straight away by address (works on most phones)
+        when (retries % 3) {
+            0 -> scanThenConnect(address, false)
+            1 -> scanThenConnect(address, true)
+            else -> openGatt(device, false, "by address")
+        }
+    }
+
+    private var scanCb: android.bluetooth.le.ScanCallback? = null
+
+    private fun stopScanCb() {
+        val cb = scanCb ?: return
+        scanCb = null
+        try { adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Exception) {}
+    }
+
+    private fun scanThenConnect(address: String, autoConnect: Boolean) {
+        val scanner = adapter?.bluetoothLeScanner
+        val fallback = { openGatt(adapter!!.getRemoteDevice(address), autoConnect, "radar not seen by scan") }
+        if (scanner == null) { fallback(); return }
+        log("connect $address try ${retries + 1}: scanning for the radar first (autoConnect=$autoConnect)")
+        val cb = object : android.bluetooth.le.ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
+                main.post {
+                    if (scanCb !== this || userDisconnect) return@post
+                    stopScanCb()
+                    log("radar seen (rssi ${result.rssi}), connecting now")
+                    // a short pause after stopping the scan helps some Bluetooth chips
+                    main.postDelayed({ if (!userDisconnect && gatt == null) openGatt(result.device, autoConnect, "after scan") }, 200)
+                }
+            }
+            override fun onScanFailed(errorCode: Int) {
+                main.post {
+                    if (scanCb !== this) return@post
+                    log("scan for radar failed: $errorCode")
+                    scanCb = null
+                    if (!userDisconnect) fallback()
+                }
+            }
+        }
+        scanCb = cb
+        try {
+            val filter = android.bluetooth.le.ScanFilter.Builder().setDeviceAddress(address).build()
+            val settings = android.bluetooth.le.ScanSettings.Builder()
+                .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            scanner.startScan(listOf(filter), settings, cb)
+        } catch (e: Exception) {
+            log("scan for radar could not start: $e")
+            scanCb = null
+            fallback()
+            return
+        }
+        main.postDelayed({
+            if (scanCb === cb) {
+                stopScanCb()
+                if (!userDisconnect) fallback()
+            }
+        }, 12_000)
+    }
+
+    private fun openGatt(device: BluetoothDevice, autoConnect: Boolean, how: String) {
+        if (userDisconnect) return
+        log("connectGatt ${device.address} ($how) autoConnect=$autoConnect try ${retries + 1}")
+        gatt = if (Build.VERSION.SDK_INT >= 26) {
+            device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, main)
+        } else {
+            device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE)
+        }
         val g = gatt
-        // some phones never report the connection: try again after 20 s
+        val address = device.address
+        // some phones never report anything: give up on this attempt and try another way
         main.postDelayed({
             if (gatt === g && connection.value == Conn.CONNECTING && !userDisconnect) {
+                log("no answer from the radar, trying another way")
                 closeGatt()
                 if (retries < MAX_RETRIES) { retries++; connect(address, auto = true) } else {
                     connection.value = Conn.DISCONNECTED
-                    messages.tryEmit("Could not connect to the radar. Make sure no other phone is connected to it.")
+                    messages.tryEmit("Could not connect to the radar. Make sure no other phone is connected to it, then tap Connect.")
                 }
             }
-        }, if (useAuto) 40_000 else 25_000)
+        }, if (autoConnect) 35_000 else 20_000)
     }
 
     private var servicesAsked = false
@@ -130,6 +199,7 @@ class RadarLink(private val context: Context) {
     }
 
     private fun closeGatt() {
+        stopScanCb()
         gatt?.let {
             try {
                 it.disconnect()
