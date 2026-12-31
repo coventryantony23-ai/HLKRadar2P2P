@@ -203,6 +203,52 @@ fun AddSensorScreen(vm: RadarEngine, nav: Nav) {
     var showAll by rememberSaveable { mutableStateOf(false) }
 
     DisposableEffect(Unit) { onDispose { vm.scanner.stopDiscovery() } }
+    val pickCtx = androidx.compose.ui.platform.LocalContext.current
+    // Android's own device picker: works even when an app's own scan finds nothing
+    val pickLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult(),
+    ) { res ->
+        if (res.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        @Suppress("DEPRECATION")
+        val dev = when (val x = res.data?.getParcelableExtra<android.os.Parcelable>(android.companion.CompanionDeviceManager.EXTRA_DEVICE)) {
+            is android.bluetooth.le.ScanResult -> x.device
+            is android.bluetooth.BluetoothDevice -> x
+            else -> null
+        }
+        if (dev != null) {
+            val n = try { dev.name } catch (_: SecurityException) { null }
+            android.util.Log.i("HLKRadar", "picker chose ${dev.address} $n")
+            vm.scanner.addFound(dev.address, n, 0)
+            address = dev.address
+            if (name.isBlank()) name = "Radar ${dev.address.takeLast(5).replace(":", "")}"
+        }
+    }
+    fun openPicker() {
+        try {
+            val cdm = pickCtx.getSystemService(android.companion.CompanionDeviceManager::class.java)
+            if (cdm == null) {
+                android.widget.Toast.makeText(pickCtx, "This phone has no device picker", android.widget.Toast.LENGTH_LONG).show()
+                return
+            }
+            val req = android.companion.AssociationRequest.Builder()
+                .addDeviceFilter(android.companion.BluetoothLeDeviceFilter.Builder().build())
+                .setSingleDevice(false)
+                .build()
+            cdm.associate(req, object : android.companion.CompanionDeviceManager.Callback() {
+                @Deprecated("old API")
+                override fun onDeviceFound(chooserLauncher: android.content.IntentSender) {
+                    pickLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(chooserLauncher).build())
+                }
+                override fun onFailure(error: CharSequence?) {
+                    android.util.Log.i("HLKRadar", "picker failed: $error")
+                    android.widget.Toast.makeText(pickCtx, "Picker: ${error ?: "no devices found"}", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }, null)
+        } catch (e: Exception) {
+            android.util.Log.i("HLKRadar", "picker error: $e")
+            android.widget.Toast.makeText(pickCtx, "Could not open the picker: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Header("Add a sensor", "Step 1: choose the type", onBack = { nav.back() })
@@ -234,6 +280,10 @@ fun AddSensorScreen(vm: RadarEngine, nav: Nav) {
                     if (scanning) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Ink)
                 }
                 SecondaryButton(if (scanning) "Scanning…" else "Scan for ${type.label.lowercase()}") { vm.scanner.startDiscovery() }
+                if (type == SensorType.RADAR) {
+                    SecondaryButton("Pick from phone's Bluetooth list") { vm.scanner.stopDiscovery(); openPicker() }
+                    Hint("Not found by Scan? This opens Android's own device list – choose HLK-LD2410_xxxx there.")
+                }
                 val seenCount by vm.scanner.seenCount.collectAsState()
                 val ctx = androidx.compose.ui.platform.LocalContext.current
                 if (vm.scanner.locationNeededAndOff()) {
